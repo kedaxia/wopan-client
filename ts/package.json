@@ -1,0 +1,1 @@
+{"description":"联通云盘（沃云盘）客户端的 TypeScript 实现（与 Python 版同一套协议，零依赖，Node >= 22 可直接运行 .ts）","license":"MIT","name":"wopan-client-ts","private":true,"type":"module","version":"1.0.0"}
