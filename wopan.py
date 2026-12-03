@@ -21,6 +21,8 @@ token 存放在 ~/.config/wopan/config.json（权限 0600），不打印 token �
   wopan.py mkdir <名称> [父目录id]      # 新建文件夹
   wopan.py rename <type> <id> <新名>    # 重命名（type：0=目录，其余=文件）
   wopan.py rm <type> <id>               # 删除到回收站（type 同上）
+  wopan.py mv <目标目录id> d:<目录id> f:<文件id> ...   # 批量移动
+  wopan.py rm d:<目录id> f:<文件id> ...                # 批量删除
   wopan.py family                       # 查看家庭云信息
   空间切换：命令后加 --space=family 或 --space=private（默认 personal）；
   私密空间密码只从环境变量 WOPAN_PRIVATE_PWD 读，不落盘。
@@ -286,6 +288,35 @@ class WoPan:
         self.request("wohome", "DeleteFile",
                      param=param, other={"secret": True})
 
+    def delete_items(self, dir_ids, file_ids, space="0"):
+        """批量删除到回收站：目录 id 与文件 id 分开传。"""
+        self.ensure()
+        param = {"spaceType": space, "vipLevel": "0",
+                 "dirList": dir_ids, "fileList": file_ids,
+                 "clientId": CLIENT_ID}
+        param.update(self._space_extras(space))
+        self.request("wohome", "DeleteFile",
+                     param=param, other={"secret": True})
+
+    def move_items(self, dir_ids, file_ids, target_dir_id,
+                   source_space="0", target_space=None):
+        """批量移动：把 dir_ids/file_ids 移到 target_dir_id，源与目标可为不同空间。"""
+        self.ensure()
+        if target_space is None:
+            target_space = source_space
+        param = {"targetDirId": target_dir_id, "sourceType": source_space,
+                 "targetType": target_space, "dirList": dir_ids,
+                 "fileList": file_ids, "secret": False, "clientId": CLIENT_ID}
+        if source_space == "1":
+            param["fromFamilyId"] = self.family_info()["familyId"]
+        if target_space == "1":
+            param["familyId"] = self.family_info()["familyId"]
+        if source_space == "4" or target_space == "4":
+            if not self.ps_token:
+                raise RuntimeError("私密空间未解锁，先调用 private_login")
+            param["psToken"] = self.ps_token
+        self.request("wohome", "MoveFile", param=param, other={"secret": True})
+
     # ---- upload2C 分片上传 ----
     def zone_url(self):
         if not getattr(self, "_zone", ""):
@@ -377,6 +408,18 @@ def fmt_size(n):
         n /= 1024
 
 
+def _parse_refs(refs):
+    dir_ids, file_ids = [], []
+    for r in refs:
+        if r.startswith("d:"):
+            dir_ids.append(r[2:])
+        elif r.startswith("f:"):
+            file_ids.append(r[2:])
+        else:
+            raise ValueError(f"条目格式应为 d:<目录id> 或 f:<文件id>：{r}")
+    return dir_ids, file_ids
+
+
 def main():
     args = sys.argv[1:]
     space = "0"
@@ -429,8 +472,18 @@ def main():
         w.rename_item(int(argv[2]), argv[3], argv[4], space)
         print("已重命名")
     elif cmd == "rm":
-        w.delete_item(int(argv[2]), argv[3], space)
+        if ":" in argv[2]:
+            # 批量形式：rm d:<目录id> f:<文件id> ...
+            dir_ids, file_ids = _parse_refs(argv[2:])
+            w.delete_items(dir_ids, file_ids, space)
+        else:
+            w.delete_item(int(argv[2]), argv[3], space)
         print("已删除（回收站）")
+    elif cmd == "mv":
+        # mv <目标目录id> d:<目录id> f:<文件id> ...（--space 同时作用于源与目标）
+        dir_ids, file_ids = _parse_refs(argv[3:])
+        w.move_items(dir_ids, file_ids, argv[2], source_space=space, target_space=space)
+        print("已移动")
     else:
         print(__doc__)
         sys.exit(2)

@@ -20,6 +20,8 @@
  *   node wopan.ts quota | user | refresh | family | ls [目录id] | url <fid>
  *   node wopan.ts upload <本地文件> [目录id] | mkdir <名称> [父目录id]
  *   node wopan.ts rename <type> <id> <新名> | rm <type> <id>（type：0=目录，其余=文件）
+ *   node wopan.ts mv <目标目录id> d:<目录id> f:<文件id> ...（批量移动）
+ *   node wopan.ts rm d:<目录id> f:<文件id> ...（批量删除）
  *   空间切换：命令后加 --space=family 或 --space=private（默认 personal）；
  *   私密空间密码只从环境变量 WOPAN_PRIVATE_PWD 读，不落盘。
  * token 也可放在 ~/.config/wopan/config.json（{"refresh_token": "..."}）。
@@ -394,6 +396,35 @@ export class WoPanClient {
     );
   }
 
+  /** 批量移动：把 dirIds/fileIds 移到 targetDirId，源与目标可为不同空间 */
+  async moveItems(opts: {
+    dirIds: string[];
+    fileIds: string[];
+    targetDirId: string;
+    sourceSpace?: SpaceType;
+    targetSpace?: SpaceType;
+  }): Promise<void> {
+    await this.ensure();
+    const sourceSpace = opts.sourceSpace ?? "0";
+    const targetSpace = opts.targetSpace ?? sourceSpace;
+    const param: Json = {
+      targetDirId: opts.targetDirId,
+      sourceType: sourceSpace,
+      targetType: targetSpace,
+      dirList: opts.dirIds,
+      fileList: opts.fileIds,
+      secret: false,
+      clientId: CLIENT_ID,
+    };
+    if (sourceSpace === "1") param.fromFamilyId = (await this.getFamilyInfo()).familyId;
+    if (targetSpace === "1") param.familyId = (await this.getFamilyInfo()).familyId;
+    if (sourceSpace === "4" || targetSpace === "4") {
+      if (!this.psToken) throw new Error("私密空间未解锁，请先调用 privateSpaceLogin");
+      param.psToken = this.psToken;
+    }
+    await this.request("wohome", "MoveFile", param, { secret: true });
+  }
+
   /** 文件类型码（ClassifyRule 的扩展名映射，未知默认 "5"） */
   async getFileType(filename: string): Promise<string> {
     const ext = filename.includes(".") ? filename.split(".").pop()!.toLowerCase() : "";
@@ -540,6 +571,17 @@ function fmtSize(n: number): string {
   return i === 0 ? `${n} B` : `${v.toFixed(1)} ${units[i]}`;
 }
 
+function parseRefs(refs: string[]): { dirIds: string[]; fileIds: string[] } {
+  const dirIds: string[] = [];
+  const fileIds: string[] = [];
+  for (const r of refs) {
+    if (r.startsWith("d:")) dirIds.push(r.slice(2));
+    else if (r.startsWith("f:")) fileIds.push(r.slice(2));
+    else throw new Error(`条目格式应为 d:<目录id> 或 f:<文件id>：${r}`);
+  }
+  return { dirIds, fileIds };
+}
+
 async function main(): Promise<void> {
   const conf = loadConf();
   const w = new WoPanClient({
@@ -593,9 +635,20 @@ async function main(): Promise<void> {
     await w.renameItem(Number(arg), argv[2], argv[3], space);
     console.log("已重命名");
   } else if (cmd === "rm") {
-    const type = Number(arg);
-    await w.deleteItems(type === 0 ? [argv[2]] : [], type === 0 ? [] : [argv[2]], space);
+    if (arg.includes(":")) {
+      // 批量形式：rm d:<目录id> f:<文件id> ...
+      const { dirIds, fileIds } = parseRefs(argv.slice(1));
+      await w.deleteItems(dirIds, fileIds, space);
+    } else {
+      const type = Number(arg);
+      await w.deleteItems(type === 0 ? [argv[2]] : [], type === 0 ? [] : [argv[2]], space);
+    }
     console.log("已删除（回收站）");
+  } else if (cmd === "mv") {
+    // mv <目标目录id> d:<目录id> f:<文件id> ...（--space 同时作用于源与目标）
+    const { dirIds, fileIds } = parseRefs(argv.slice(2));
+    await w.moveItems({ dirIds, fileIds, targetDirId: arg, sourceSpace: space, targetSpace: space });
+    console.log("已移动");
   } else {
     const files = await w.listFiles(cmd === "ls" && arg ? arg : "0", space);
     for (const f of files) {

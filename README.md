@@ -50,6 +50,8 @@ python3 -m venv .venv
 .venv/bin/python wopan.py mkdir <名称> [父目录id]      # 新建文件夹
 .venv/bin/python wopan.py rename <type> <id> <新名>    # 重命名（0=目录，其余=文件）
 .venv/bin/python wopan.py rm <type> <id>               # 删除到回收站
+.venv/bin/python wopan.py mv <目标目录id> d:<目录id> f:<文件id> ...   # 批量移动
+.venv/bin/python wopan.py rm d:<目录id> f:<文件id> ...                # 批量删除
 .venv/bin/python wopan.py family                       # 家庭云信息
 ```
 
@@ -70,7 +72,7 @@ TypeScript 版（`ts/wopan.ts`）命令完全相同，把 `python wopan.py` 换�
 
 ## 相关实现
 
-同一套协议还有一个 Web 管理页实现（运行在 Muse 空间「联通云盘管理」里）：支持个人/家庭/私密三个空间的切换与管理、文件浏览/搜索、新建/重命名/删除、下载直链、upload2C 分片上传，以及图片预览——注意联通的下载直链返回 `application/octet-stream` + `attachment`，浏览器 `<img>` 不会渲染，图片预览需由服务端代理字节并按真实类型返回。私密空间在页面里输密码解锁，服务端只保留 psToken、不保存密码。
+同一套协议还有一个 Web 管理页实现（运行在 Muse 空间「联通云盘管理」里）：支持个人/家庭/私密三个空间的切换与管理、文件浏览/搜索、新建/重命名/删除、批量删除与批量移动、下载直链、upload2C 分片上传，以及图片预览——注意联通的下载直链返回 `application/octet-stream` + `attachment`，浏览器 `<img>` 不会渲染，图片预览需由服务端代理字节并按真实类型返回。私密空间在页面里输密码解锁，服务端只保留 psToken、不保存密码。
 
 该页面服务端所用协议的 TypeScript 同源实现已收录在本仓库 `ts/` 目录（`ts/wopan.ts`，含信封签名、AES 加解密、token 轮换、目录操作与 upload2C 上传；零依赖，Node ≥ 22 可直接运行，命令行用法与 Python 版一致）。空间的页面 UI 代码运行在托管运行时，未包含在本仓库。
 
