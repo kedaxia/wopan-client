@@ -17,10 +17,13 @@ token 存放在 ~/.config/wopan/config.json（权限 0600），不打印 token �
   wopan.py quota            # 查看容量
   wopan.py ls [目录id]      # 列目录（默认根目录 0，个人空间）
   wopan.py url <fid>        # 取下载直链
-  wopan.py upload <本地文件> [目录id]   # upload2C 分片上传到个人空间
+  wopan.py upload <本地文件> [目录id]   # upload2C 分片上传
   wopan.py mkdir <名称> [父目录id]      # 新建文件夹
   wopan.py rename <type> <id> <新名>    # 重命名（type：0=目录，其余=文件）
   wopan.py rm <type> <id>               # 删除到回收站（type 同上）
+  wopan.py family                       # 查看家庭云信息
+  空间切换：命令后加 --space=family 或 --space=private（默认 personal）；
+  私密空间密码只从环境变量 WOPAN_PRIVATE_PWD 读，不落盘。
 """
 import base64
 import hashlib
@@ -77,6 +80,8 @@ class WoPan:
         self.refresh_token = os.environ.get("WOPAN_REFRESH_TOKEN") or conf.get("refresh_token", "")
         self.access_token = conf.get("access_token", "")
         self.phone = conf.get("phone", "")
+        self.ps_token = ""
+        self._family_record = None
 
     def _key_for(self, channel):
         if channel == "api-user":
@@ -164,45 +169,89 @@ class WoPan:
                             param={"phoneNum": self.phone_num(), "clientId": CLIENT_ID},
                             other={"secret": True})
 
-    def ls(self, dir_id="0"):
+    def ls(self, dir_id="0", space="0"):
         self.ensure()
         files, page = [], 0
         while True:
+            param = {"spaceType": space, "parentDirectoryId": dir_id,
+                     "pageNum": page, "pageSize": 100,
+                     "sortRule": 1, "clientId": CLIENT_ID}
+            param.update(self._space_extras(space))
             data = self.request("wohome", "QueryAllFiles",
-                                param={"spaceType": "0", "parentDirectoryId": dir_id,
-                                       "pageNum": page, "pageSize": 100,
-                                       "sortRule": 1, "clientId": CLIENT_ID},
-                                other={"secret": True})
+                                param=param, other={"secret": True})
             batch = data.get("files", [])
             files.extend(batch)
             if len(batch) < 100:
                 return files
             page += 1
 
-    def download_url(self, fid):
+    def download_url(self, fid, space="0"):
         self.ensure()
-        data = self.request("wohome", "GetDownloadUrlV2",
-                            param={"type": "1", "fidList": [fid], "clientId": CLIENT_ID},
-                            other={"secret": True})
-        return data["list"][0]["downloadUrl"]
+        try:
+            data = self.request("wohome", "GetDownloadUrlV2",
+                                param={"type": "1", "fidList": [fid], "clientId": CLIENT_ID},
+                                other={"secret": True})
+            return data["list"][0]["downloadUrl"]
+        except Exception:
+            if space == "0":
+                raise
+            # 家庭/私密空间按 fid 取链失败时，回退带空间参数的旧版接口
+            param = {"fidList": [fid], "clientId": CLIENT_ID, "spaceType": space}
+            param.update(self._space_extras(space))
+            data = self.request("wohome", "GetDownloadUrl",
+                                param=param, other={"secret": True})
+            return data[0]["downloadUrl"]
+
+    def _family_record_full(self):
+        if self._family_record is None:
+            self._family_record = self.request(
+                "wohome", "FamilyUserCurrentEncode",
+                param={"clientId": CLIENT_ID}, other={"secret": True})
+        return self._family_record
 
     def _family_default_home_id(self):
         if not getattr(self, "_home_id", ""):
-            data = self.request("wohome", "FamilyUserCurrentEncode",
-                                param={"clientId": CLIENT_ID},
-                                other={"secret": True})
-            self._home_id = str(data["defaultHomeId"])
+            self._home_id = str(self._family_record_full()["defaultHomeId"])
         return self._home_id
 
-    def create_directory(self, parent_id, name):
+    def family_info(self):
+        """家庭信息；familyId 实测取 defaultHomeId（管理页已在真实账号验证）。"""
+        self.ensure()
+        data = self._family_record_full()
+        home = data.get("defaultHomeId")
+        return {"joined": data.get("id") is not None or home is not None,
+                "familyId": str(home) if home is not None else str(data.get("id", "")),
+                "groupName": data.get("groupName", ""),
+                "count": data.get("count", "")}
+
+    def private_login(self, pwd):
+        """私密空间解锁：密码只用于换取 psToken，不保存密码本体。"""
+        self.ensure()
+        data = self.request("wohome", "PrivateSpaceLogin",
+                            param={"pwd": pwd, "clientId": CLIENT_ID},
+                            other={"secret": True})
+        self.ps_token = data["psToken"]
+
+    def _space_extras(self, space):
+        if space == "1":
+            return {"familyId": self.family_info()["familyId"]}
+        if space == "4":
+            if not self.ps_token:
+                raise RuntimeError("私密空间未解锁，先调用 private_login")
+            return {"psToken": self.ps_token}
+        return {}
+
+    def create_directory(self, parent_id, name, space="0"):
         """个人空间建目录也要带 familyId（defaultHomeId）。"""
         self.ensure()
+        param = {"spaceType": space, "parentDirectoryId": parent_id,
+                 "directoryName": name, "clientId": CLIENT_ID}
+        if space == "0":
+            param["familyId"] = self._family_default_home_id()
+        else:
+            param.update(self._space_extras(space))
         data = self.request("wohome", "CreateDirectory",
-                            param={"spaceType": "0",
-                                   "familyId": self._family_default_home_id(),
-                                   "parentDirectoryId": parent_id,
-                                   "directoryName": name, "clientId": CLIENT_ID},
-                            other={"secret": True})
+                            param=param, other={"secret": True})
         return data["id"]
 
     def get_file_type(self, filename):
@@ -218,22 +267,24 @@ class WoPan:
                 self._classify = {}
         return self._classify.get(ext, "5")
 
-    def rename_item(self, type_, item_id, name):
+    def rename_item(self, type_, item_id, name, space="0"):
         self.ensure()
+        param = {"spaceType": space, "type": type_,
+                 "fileType": "0" if type_ == 0 else self.get_file_type(name),
+                 "id": item_id, "name": name, "clientId": CLIENT_ID}
+        param.update(self._space_extras(space))
         self.request("wohome", "RenameFileOrDirectory",
-                     param={"spaceType": "0", "type": type_,
-                            "fileType": "0" if type_ == 0 else self.get_file_type(name),
-                            "id": item_id, "name": name, "clientId": CLIENT_ID},
-                     other={"secret": True})
+                     param=param, other={"secret": True})
 
-    def delete_item(self, type_, item_id):
+    def delete_item(self, type_, item_id, space="0"):
         self.ensure()
+        param = {"spaceType": space, "vipLevel": "0",
+                 "dirList": [item_id] if type_ == 0 else [],
+                 "fileList": [] if type_ == 0 else [item_id],
+                 "clientId": CLIENT_ID}
+        param.update(self._space_extras(space))
         self.request("wohome", "DeleteFile",
-                     param={"spaceType": "0", "vipLevel": "0",
-                            "dirList": [item_id] if type_ == 0 else [],
-                            "fileList": [] if type_ == 0 else [item_id],
-                            "clientId": CLIENT_ID},
-                     other={"secret": True})
+                     param=param, other={"secret": True})
 
     # ---- upload2C 分片上传 ----
     def zone_url(self):
@@ -246,8 +297,8 @@ class WoPan:
                 self._zone = DEFAULT_ZONE_URL
         return self._zone
 
-    def upload_file(self, path, dir_id="0"):
-        """上传本地文件到个人空间目标目录，返回 fid。
+    def upload_file(self, path, dir_id="0", space="0"):
+        """上传本地文件到目标目录，返回 fid。
 
         分片规则与 wopan-sdk-go 一致：每片 8 MiB，
         totalPart = size // 8MiB（为 0 取 1），最后一片为剩余全部字节。
@@ -255,11 +306,12 @@ class WoPan:
         self.ensure()
         name = os.path.basename(path)
         size = os.path.getsize(path)
-        raw = json.dumps({"spaceType": "0", "directoryId": dir_id,
-                          "batchNo": time.strftime("%Y%m%d%H%M%S"),
-                          "fileName": name, "fileSize": size,
-                          "fileType": self.get_file_type(name)},
-                         separators=(",", ":"), ensure_ascii=False).encode()
+        info = {"spaceType": space, "directoryId": dir_id,
+                "batchNo": time.strftime("%Y%m%d%H%M%S"),
+                "fileName": name, "fileSize": size,
+                "fileType": self.get_file_type(name)}
+        info.update(self._space_extras(space))
+        raw = json.dumps(info, separators=(",", ":"), ensure_ascii=False).encode()
         file_info = aes_encrypt(raw, self._key_for("wohome"))
         total_part = size // PART_SIZE or 1
         unique_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
@@ -326,8 +378,21 @@ def fmt_size(n):
 
 
 def main():
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "ls"
+    args = sys.argv[1:]
+    space = "0"
+    for a in list(args):
+        if a.startswith("--space="):
+            space = {"family": "1", "private": "4"}.get(a.split("=", 1)[1], "0")
+            args.remove(a)
+    cmd = args[0] if args else "ls"
+    argv = [sys.argv[0]] + args
     w = WoPan()
+    if space == "4" and cmd not in ("refresh",):
+        pwd = os.environ.get("WOPAN_PRIVATE_PWD")
+        if not pwd:
+            print("私密空间需要环境变量 WOPAN_PRIVATE_PWD（不会保存）")
+            sys.exit(2)
+        w.private_login(pwd)
     if cmd == "refresh":
         d = w.refresh()
         print(f"刷新成功，access_token 有效期 {d.get('expires_in')} 秒（token 已存入本机配置）")
@@ -339,26 +404,32 @@ def main():
         total = int(q["byteTotalSize"])
         used = int(q["byteUsedSize"])
         print(f"容量：已用 {fmt_size(used)} / 共 {fmt_size(total)}（{used / total * 100:.1f}%）")
+    elif cmd == "family":
+        f = w.family_info()
+        if f["joined"]:
+            print(f"家庭云：「{f['groupName']}」，成员 {f['count']}，familyId={f['familyId']}")
+        else:
+            print("该账号未加入家庭云")
     elif cmd == "ls":
-        files = w.ls(sys.argv[2] if len(sys.argv) > 2 else "0")
+        files = w.ls(argv[2] if len(argv) > 2 else "0", space)
         for f in files:
             kind = "目录" if f["type"] == 0 else "文件"
             size = "-" if f["type"] == 0 else fmt_size(f["size"])
             print(f"[{kind}] {f['name']}  {size}  id={f['id']} fid={f['fid']}")
         print(f"共 {len(files)} 项")
     elif cmd == "url":
-        print(w.download_url(sys.argv[2]))
+        print(w.download_url(argv[2], space))
     elif cmd == "upload":
-        fid = w.upload_file(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "0")
+        fid = w.upload_file(argv[2], argv[3] if len(argv) > 3 else "0", space)
         print(f"上传成功，fid={fid}")
     elif cmd == "mkdir":
-        new_id = w.create_directory(sys.argv[3] if len(sys.argv) > 3 else "0", sys.argv[2])
+        new_id = w.create_directory(argv[3] if len(argv) > 3 else "0", argv[2], space)
         print(f"已新建文件夹，id={new_id}")
     elif cmd == "rename":
-        w.rename_item(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+        w.rename_item(int(argv[2]), argv[3], argv[4], space)
         print("已重命名")
     elif cmd == "rm":
-        w.delete_item(int(sys.argv[2]), sys.argv[3])
+        w.delete_item(int(argv[2]), argv[3], space)
         print("已删除（回收站）")
     else:
         print(__doc__)

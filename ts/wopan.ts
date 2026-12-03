@@ -17,9 +17,11 @@
  *
  * 用法（命令行，与 Python 版相同命令）：
  *   WOPAN_REFRESH_TOKEN=xxx node wopan.ts ls
- *   node wopan.ts quota | user | refresh | ls [目录id] | url <fid>
+ *   node wopan.ts quota | user | refresh | family | ls [目录id] | url <fid>
  *   node wopan.ts upload <本地文件> [目录id] | mkdir <名称> [父目录id]
  *   node wopan.ts rename <type> <id> <新名> | rm <type> <id>（type：0=目录，其余=文件）
+ *   空间切换：命令后加 --space=family 或 --space=private（默认 personal）；
+ *   私密空间密码只从环境变量 WOPAN_PRIVATE_PWD 读，不落盘。
  * token 也可放在 ~/.config/wopan/config.json（{"refresh_token": "..."}）。
  * token 是账号凭证：不要提交进仓库、不要公开分享。
  */
@@ -59,6 +61,16 @@ export interface WoPanTokens {
   refreshToken: string;
 }
 
+/** 空间类型：个人 "0"、家庭 "1"、私密 "4" */
+export type SpaceType = "0" | "1" | "4";
+
+export interface FamilyInfo {
+  joined: boolean;
+  familyId: string;
+  groupName: string;
+  memberCount: string;
+}
+
 function aesEncrypt(data: Buffer, key: Buffer): string {
   const c = createCipheriv("aes-128-cbc", key, IV);
   return Buffer.concat([c.update(data), c.final()]).toString("base64");
@@ -89,6 +101,8 @@ export class WoPanClient {
   private zoneUrl = "";
   private classifyTypes: Record<string, string> | null = null;
   private defaultHomeId = "";
+  private familyRecord: Record<string, unknown> | null = null;
+  private psToken = "";
   /** token 轮换后回调（新 access/refresh token），由调用方负责持久化 */
   onTokensRefreshed: ((t: WoPanTokens) => void) | null = null;
 
@@ -207,8 +221,8 @@ export class WoPanClient {
     };
   }
 
-  /** 列个人空间目录（自动翻页）。根目录 id 为 "0"。 */
-  async listFiles(dirId = "0"): Promise<WoPanFile[]> {
+  /** 列目录（自动翻页）。根目录 id 为 "0"；space 为空间类型，默认个人空间。 */
+  async listFiles(dirId = "0", space: SpaceType = "0"): Promise<WoPanFile[]> {
     await this.ensure();
     const files: WoPanFile[] = [];
     let page = 0;
@@ -217,12 +231,13 @@ export class WoPanClient {
         "wohome",
         "QueryAllFiles",
         {
-          spaceType: "0",
+          spaceType: space,
           parentDirectoryId: dirId,
           pageNum: page,
           pageSize: 100,
           sortRule: 1,
           clientId: CLIENT_ID,
+          ...(await this.spaceExtras(space)),
         },
         { secret: true },
       )) as { files: WoPanFile[] };
@@ -233,39 +248,106 @@ export class WoPanClient {
     }
   }
 
-  async downloadUrl(fid: string): Promise<string> {
+  async downloadUrl(fid: string, space: SpaceType = "0"): Promise<string> {
     await this.ensure();
-    const data = (await this.request(
-      "wohome",
-      "GetDownloadUrlV2",
-      { type: "1", fidList: [fid], clientId: CLIENT_ID },
-      { secret: true },
-    )) as { list: { downloadUrl: string }[] };
-    return data.list[0].downloadUrl;
+    try {
+      const data = (await this.request(
+        "wohome",
+        "GetDownloadUrlV2",
+        { type: "1", fidList: [fid], clientId: CLIENT_ID },
+        { secret: true },
+      )) as { list: { downloadUrl: string }[] };
+      return data.list[0].downloadUrl;
+    } catch (e) {
+      if (space === "0") throw e;
+      // 家庭/私密空间按 fid 取链失败时，回退带空间参数的旧版接口
+      const data = (await this.request(
+        "wohome",
+        "GetDownloadUrl",
+        {
+          fidList: [fid],
+          clientId: CLIENT_ID,
+          spaceType: space,
+          ...(await this.spaceExtras(space)),
+        },
+        { secret: true },
+      )) as { downloadUrl: string }[];
+      return data[0].downloadUrl;
+    }
+  }
+
+  /** FamilyUserCurrentEncode 原始记录（家庭信息 + defaultHomeId），缓存复用 */
+  private async familyRecordFull(): Promise<Record<string, unknown>> {
+    if (!this.familyRecord) {
+      this.familyRecord = (await this.request(
+        "wohome",
+        "FamilyUserCurrentEncode",
+        { clientId: CLIENT_ID },
+        { secret: true },
+      )) as Record<string, unknown>;
+    }
+    return this.familyRecord;
   }
 
   /** 个人空间建目录也要带 familyId（FamilyUserCurrentEncode 的 defaultHomeId） */
   private async familyDefaultHomeId(): Promise<string> {
     if (!this.defaultHomeId) {
-      const data = (await this.request(
-        "wohome",
-        "FamilyUserCurrentEncode",
-        { clientId: CLIENT_ID },
-        { secret: true },
-      )) as { defaultHomeId: number | string };
+      const data = await this.familyRecordFull();
       this.defaultHomeId = String(data.defaultHomeId);
     }
     return this.defaultHomeId;
   }
 
-  async createDirectory(parentId: string, name: string): Promise<string> {
+  /** 家庭空间的 familyId：实测取 defaultHomeId（管理页已在真实账号验证），无值时回退记录 id */
+  async getFamilyInfo(): Promise<FamilyInfo> {
+    await this.ensure();
+    const data = await this.familyRecordFull();
+    const familyId = data.defaultHomeId != null ? String(data.defaultHomeId) : String(data.id ?? "");
+    return {
+      joined: Boolean(data.id != null || data.defaultHomeId != null),
+      familyId,
+      groupName: String(data.groupName ?? ""),
+      memberCount: String(data.count ?? ""),
+    };
+  }
+
+  /** 私密空间解锁：密码只用于换取 psToken，不保存密码本体 */
+  async privateSpaceLogin(pwd: string): Promise<void> {
+    await this.ensure();
+    const data = (await this.request(
+      "wohome",
+      "PrivateSpaceLogin",
+      { pwd, clientId: CLIENT_ID },
+      { secret: true },
+    )) as { psToken: string };
+    this.psToken = data.psToken;
+  }
+
+  get privateUnlocked(): boolean {
+    return this.psToken !== "";
+  }
+
+  /** 各空间请求需附加的参数：家庭带 familyId，私密带 psToken */
+  private async spaceExtras(space: SpaceType): Promise<Record<string, string>> {
+    if (space === "1") return { familyId: (await this.getFamilyInfo()).familyId };
+    if (space === "4") {
+      if (!this.psToken) throw new Error("私密空间未解锁，请先调用 privateSpaceLogin");
+      return { psToken: this.psToken };
+    }
+    return {};
+  }
+
+  async createDirectory(parentId: string, name: string, space: SpaceType = "0"): Promise<string> {
     await this.ensure();
     const data = (await this.request(
       "wohome",
       "CreateDirectory",
       {
-        spaceType: "0",
-        familyId: await this.familyDefaultHomeId(),
+        spaceType: space,
+        // 个人空间建目录也要带 defaultHomeId；家庭/私密按各自空间参数
+        ...(space === "0"
+          ? { familyId: await this.familyDefaultHomeId() }
+          : await this.spaceExtras(space)),
         parentDirectoryId: parentId,
         directoryName: name,
         clientId: CLIENT_ID,
@@ -276,35 +358,37 @@ export class WoPanClient {
   }
 
   /** type: 0 = 目录，其余 = 文件（与列表里的 type 一致） */
-  async renameItem(type: number, id: string, name: string): Promise<void> {
+  async renameItem(type: number, id: string, name: string, space: SpaceType = "0"): Promise<void> {
     await this.ensure();
     await this.request(
       "wohome",
       "RenameFileOrDirectory",
       {
-        spaceType: "0",
+        spaceType: space,
         type,
         fileType: type === 0 ? "0" : await this.getFileType(name),
         id,
         name,
         clientId: CLIENT_ID,
+        ...(await this.spaceExtras(space)),
       },
       { secret: true },
     );
   }
 
   /** 删除到回收站：目录 id 与文件 id 分开传 */
-  async deleteItems(dirIds: string[], fileIds: string[]): Promise<void> {
+  async deleteItems(dirIds: string[], fileIds: string[], space: SpaceType = "0"): Promise<void> {
     await this.ensure();
     await this.request(
       "wohome",
       "DeleteFile",
       {
-        spaceType: "0",
+        spaceType: space,
         vipLevel: "0",
         dirList: dirIds,
         fileList: fileIds,
         clientId: CLIENT_ID,
+        ...(await this.spaceExtras(space)),
       },
       { secret: true },
     );
@@ -361,18 +445,24 @@ export class WoPanClient {
     name: string,
     data: Uint8Array,
     dirId: string,
-    opts: { contentType?: string; onProgress?: (done: number, total: number) => void } = {},
+    opts: {
+      contentType?: string;
+      space?: SpaceType;
+      onProgress?: (done: number, total: number) => void;
+    } = {},
   ): Promise<string> {
     await this.ensure();
+    const space = opts.space ?? "0";
     const zone = await this.getZoneUrl();
     const size = data.byteLength;
     const fileInfo = this.encryptParam("wohome", {
-      spaceType: "0",
+      spaceType: space,
       directoryId: dirId,
       batchNo: batchNoNow(),
       fileName: name,
       fileSize: size,
       fileType: await this.getFileType(name),
+      ...(await this.spaceExtras(space)),
     });
     let totalPart = Math.floor(size / PART_SIZE);
     if (totalPart === 0) totalPart = 1;
@@ -461,11 +551,26 @@ async function main(): Promise<void> {
     conf.access_token = t.accessToken;
     saveConf(conf);
   };
-  const argv = process.argv.slice(2);
+  const rawArgs = process.argv.slice(2);
+  const spaceArg = rawArgs.find((a) => a.startsWith("--space="))?.split("=")[1] ?? "personal";
+  const space: SpaceType = spaceArg === "family" ? "1" : spaceArg === "private" ? "4" : "0";
+  const argv = rawArgs.filter((a) => !a.startsWith("--space="));
+  if (space === "4") {
+    const pwd = process.env.WOPAN_PRIVATE_PWD;
+    if (!pwd) throw new Error("私密空间需要环境变量 WOPAN_PRIVATE_PWD（不会保存）");
+    await w.privateSpaceLogin(pwd);
+  }
   const [cmd, arg] = argv;
   if (cmd === "refresh") {
     await w.refresh();
     console.log("刷新成功（token 已回存本机配置）");
+  } else if (cmd === "family") {
+    const f = await w.getFamilyInfo();
+    console.log(
+      f.joined
+        ? `家庭云：「${f.groupName}」，成员 ${f.memberCount}，familyId=${f.familyId}`
+        : "该账号未加入家庭云",
+    );
   } else if (cmd === "user") {
     const u = await w.queryUser();
     console.log(`用户：${u.userName}（userId=${u.userId}，注册于 ${u.registerTime}）`);
@@ -473,25 +578,26 @@ async function main(): Promise<void> {
     const q = await w.quota();
     console.log(`容量：已用 ${fmtSize(q.used)} / 共 ${fmtSize(q.total)}（${((q.used / q.total) * 100).toFixed(1)}%）`);
   } else if (cmd === "url") {
-    console.log(await w.downloadUrl(arg));
+    console.log(await w.downloadUrl(arg, space));
   } else if (cmd === "upload") {
     const data = readFileSync(arg);
     const fid = await w.uploadBuffer(basename(arg), data, argv[2] ?? "0", {
+      space,
       onProgress: (done, total) => process.stdout.write(`\r上传 ${basename(arg)}：${done}/${total} 字节`),
     });
     console.log(`\n上传成功，fid=${fid}`);
   } else if (cmd === "mkdir") {
-    const id = await w.createDirectory(argv[2] ?? "0", arg);
+    const id = await w.createDirectory(argv[2] ?? "0", arg, space);
     console.log(`已新建文件夹，id=${id}`);
   } else if (cmd === "rename") {
-    await w.renameItem(Number(arg), argv[2], argv[3]);
+    await w.renameItem(Number(arg), argv[2], argv[3], space);
     console.log("已重命名");
   } else if (cmd === "rm") {
     const type = Number(arg);
-    await w.deleteItems(type === 0 ? [argv[2]] : [], type === 0 ? [] : [argv[2]]);
+    await w.deleteItems(type === 0 ? [argv[2]] : [], type === 0 ? [] : [argv[2]], space);
     console.log("已删除（回收站）");
   } else {
-    const files = await w.listFiles(cmd === "ls" && arg ? arg : "0");
+    const files = await w.listFiles(cmd === "ls" && arg ? arg : "0", space);
     for (const f of files) {
       const kind = f.type === 0 ? "目录" : "文件";
       const size = f.type === 0 ? "-" : fmtSize(f.size);
