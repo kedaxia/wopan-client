@@ -53,7 +53,10 @@ python3 -m venv .venv
 .venv/bin/python wopan.py mv <目标目录id> d:<目录id> f:<文件id> ...   # 批量移动
 .venv/bin/python wopan.py rm d:<目录id> f:<文件id> ...                # 批量删除
 .venv/bin/python wopan.py family                       # 家庭云信息
+.venv/bin/python wopan.py serve [端口]                 # 本地网页模式（默认 8800）
 ```
+
+本地网页模式（serve）：在本机起一个只绑 127.0.0.1 的小 HTTP 服务，浏览器打开就是文件列表，点图片/视频即预览——由客户端流式转发联通直链的字节并修正响应头（图片类型、inline、透传 Range），浏览器可边下边显示并使用自身缓存，与 OpenList 的代理模式同一思路。无鉴权，仅供本机使用，不要改绑公网地址。
 
 空间切换：命令后加 `--space=family` 或 `--space=private`（默认个人空间）；私密空间密码只从环境变量 `WOPAN_PRIVATE_PWD` 读，不落盘。三个空间（个人/家庭/私密）都支持 ls / url / upload / mkdir / rename / rm。
 

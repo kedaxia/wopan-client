@@ -22,6 +22,7 @@
  *   node wopan.ts rename <type> <id> <新名> | rm <type> <id>（type：0=目录，其余=文件）
  *   node wopan.ts mv <目标目录id> d:<目录id> f:<文件id> ...（批量移动）
  *   node wopan.ts rm d:<目录id> f:<文件id> ...（批量删除）
+ *   node wopan.ts serve [端口]（本地网页模式，默认 8800，仅本机：列表页 + 流式预览）
  *   空间切换：命令后加 --space=family 或 --space=private（默认 personal）；
  *   私密空间密码只从环境变量 WOPAN_PRIVATE_PWD 读，不落盘。
  * token 也可放在 ~/.config/wopan/config.json（{"refresh_token": "..."}）。
@@ -29,6 +30,7 @@
  */
 import { createCipheriv, createDecipheriv, createHash, randomInt } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from "node:fs";
+import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 
@@ -582,6 +584,124 @@ function parseRefs(refs: string[]): { dirIds: string[]; fileIds: string[] } {
   return { dirIds, fileIds };
 }
 
+// ---- 本地网页模式（serve）----
+// 与 OpenList 相同的思路：本机起 HTTP 服务，浏览器里浏览列表；
+// 看图/看视频时由本进程流式转发联通直链的字节，并把响应头改对
+// （Content-Type 按扩展名、inline 显示、透传 Range 支持边下边播与拖动），
+// 浏览器可直接渐进渲染并用自身缓存。仅绑定 127.0.0.1，无鉴权，切勿改绑公网。
+
+const MIME_BY_EXT: Record<string, string> = {
+  jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif",
+  webp: "image/webp", bmp: "image/bmp", avif: "image/avif", heic: "image/heic",
+  mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm", mkv: "video/x-matroska",
+  mp3: "audio/mpeg", pdf: "application/pdf",
+};
+const IMG_EXTS = new Set(["jpg", "jpeg", "png", "gif", "webp", "bmp", "avif", "heic"]);
+const VID_EXTS = new Set(["mp4", "mov", "webm", "mkv", "avi", "m4v"]);
+
+function escHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function extOf(name: string): string {
+  return name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+}
+
+async function serveLocal(w: WoPanClient, port: number, space: SpaceType): Promise<void> {
+  const page = (title: string, inner: string) =>
+    `<!doctype html><meta charset=utf-8>` +
+    `<meta name=viewport content="width=device-width,initial-scale=1">` +
+    `<title>${escHtml(title)}</title>` +
+    `<style>body{font-family:system-ui;margin:24px;background:#111;color:#eee}` +
+    `a{color:#7cc4ff;text-decoration:none}table{border-collapse:collapse;width:100%}` +
+    `td{padding:8px;border-bottom:1px solid #333}img.th{height:44px;border-radius:4px}` +
+    `.sz{color:#999;font-size:12px}</style>${inner}`;
+  const server = createServer(async (req, res) => {
+    try {
+      const u = new URL(req.url ?? "/", "http://127.0.0.1");
+      const parts = u.pathname.split("/").filter(Boolean).map(decodeURIComponent);
+      if (parts.length === 0) {
+        res.writeHead(302, { Location: "/list/0" });
+        res.end();
+        return;
+      }
+      if (parts[0] === "list" && parts[1]) {
+        const dirId = parts[1];
+        const up = u.searchParams.get("up");
+        const files = await w.listFiles(dirId, space);
+        let rows = "";
+        if (dirId !== "0") {
+          rows += `<tr><td colspan=2><a href="/list/${encodeURIComponent(up ?? "0")}">⬆ 上一级</a>` +
+            `　<a href="/list/0">根目录</a></td></tr>`;
+        }
+        for (const f of files) {
+          if (f.type === 0) {
+            rows += `<tr><td>📁 <a href="/list/${encodeURIComponent(f.id)}?up=${encodeURIComponent(dirId)}">${escHtml(f.name)}</a></td><td class=sz>文件夹</td></tr>`;
+          } else {
+            const ext = extOf(f.name);
+            const link = IMG_EXTS.has(ext) || VID_EXTS.has(ext)
+              ? `/view/${encodeURIComponent(f.fid)}?name=${encodeURIComponent(f.name)}`
+              : `/file/${encodeURIComponent(f.fid)}?name=${encodeURIComponent(f.name)}`;
+            const thumb = f.thumbUrl ? `<img class=th src="${escHtml(f.thumbUrl)}" loading=lazy> ` : "";
+            rows += `<tr><td>${thumb}<a href="${link}">${escHtml(f.name)}</a></td><td class=sz>${fmtSize(f.size)}</td></tr>`;
+          }
+        }
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(page("联通云盘", `<h3>目录 ${escHtml(dirId)}</h3><table>${rows}</table>`));
+        return;
+      }
+      if (parts[0] === "view" && parts[1]) {
+        const name = u.searchParams.get("name") ?? "";
+        const src = `/file/${encodeURIComponent(parts[1])}?name=${encodeURIComponent(name)}`;
+        const media = VID_EXTS.has(extOf(name))
+          ? `<video controls autoplay style="max-width:100%;max-height:92vh" src="${src}"></video>`
+          : `<img style="max-width:100%;max-height:92vh" src="${src}">`;
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(page(name || "预览",
+          `<p><a href="javascript:history.back()">← 返回</a>　${escHtml(name)}</p><div style="text-align:center">${media}</div>`));
+        return;
+      }
+      if (parts[0] === "file" && parts[1]) {
+        const name = u.searchParams.get("name") ?? "";
+        const direct = await w.downloadUrl(parts[1], space);
+        const headers: Record<string, string> = { "User-Agent": UA };
+        if (req.headers.range) headers.Range = req.headers.range;
+        const resp = await fetch(direct, { headers });
+        const out: Record<string, string> = {
+          "Content-Type": MIME_BY_EXT[extOf(name)] ?? resp.headers.get("content-type") ?? "application/octet-stream",
+          "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(name)}`,
+          "Cache-Control": "private, max-age=3600",
+        };
+        for (const h of ["content-length", "content-range", "accept-ranges", "etag", "last-modified"]) {
+          const v = resp.headers.get(h);
+          if (v) out[h] = v;
+        }
+        res.writeHead(resp.status, out);
+        if (resp.body) {
+          const reader = resp.body.getReader();
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            res.write(value);
+          }
+        }
+        res.end();
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(page("404", "<p>没有这个路径</p>"));
+    } catch (e) {
+      // API 错误（如 token 失效）渲染成错误页，不崩服务
+      if (!res.headersSent) res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(page("出错了", `<p>出错了：${escHtml((e as Error).message)}</p>`));
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  console.log(`联通云盘本地模式已启动：http://127.0.0.1:${port}/ （仅本机可访问，Ctrl+C 退出）`);
+  await new Promise<void>(() => {});
+}
+
 async function main(): Promise<void> {
   const conf = loadConf();
   const w = new WoPanClient({
@@ -649,6 +769,8 @@ async function main(): Promise<void> {
     const { dirIds, fileIds } = parseRefs(argv.slice(2));
     await w.moveItems({ dirIds, fileIds, targetDirId: arg, sourceSpace: space, targetSpace: space });
     console.log("已移动");
+  } else if (cmd === "serve") {
+    await serveLocal(w, arg && /^\d+$/.test(arg) ? Number(arg) : 8800, space);
   } else {
     const files = await w.listFiles(cmd === "ls" && arg ? arg : "0", space);
     for (const f of files) {

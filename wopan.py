@@ -24,6 +24,7 @@ token 存放在 ~/.config/wopan/config.json（权限 0600），不打印 token �
   wopan.py mv <目标目录id> d:<目录id> f:<文件id> ...   # 批量移动
   wopan.py rm d:<目录id> f:<文件id> ...                # 批量删除
   wopan.py family                       # 查看家庭云信息
+  wopan.py serve [端口]                 # 本地网页模式（默认 8800，仅本机）：列表页 + 流式预览
   空间切换：命令后加 --space=family 或 --space=private（默认 personal）；
   私密空间密码只从环境变量 WOPAN_PRIVATE_PWD 读，不落盘。
 """
@@ -420,6 +421,156 @@ def _parse_refs(refs):
     return dir_ids, file_ids
 
 
+# ---- 本地网页模式（serve）----
+# 与 OpenList 相同的思路：本机起 HTTP 服务，浏览器里浏览列表；
+# 看图/看视频时由本进程流式转发联通直链的字节，并把响应头改对
+# （Content-Type 按扩展名、inline 显示、透传 Range 支持边下边播与拖动），
+# 浏览器可直接渐进渲染并用自身缓存。仅绑定 127.0.0.1，无鉴权，切勿改绑公网。
+
+_IMG_EXT = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".heic"}
+_VID_EXT = {".mp4", ".mov", ".webm", ".mkv", ".avi", ".m4v"}
+
+
+def serve(w, port=8800, space="0"):
+    import html as html_mod
+    import mimetypes
+    import shutil
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, quote, urlparse
+
+    lock = threading.Lock()
+
+    def api(fn, *a):
+        with lock:
+            return fn(*a)
+
+    def esc(s):
+        return html_mod.escape(str(s), quote=True)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _html(self, code, body):
+            data = body.encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _page(self, title, inner):
+            return ("<!doctype html><meta charset=utf-8>"
+                    "<meta name=viewport content='width=device-width,initial-scale=1'>"
+                    f"<title>{esc(title)}</title>"
+                    "<style>body{font-family:system-ui;margin:24px;background:#111;color:#eee}"
+                    "a{color:#7cc4ff;text-decoration:none}table{border-collapse:collapse;width:100%}"
+                    "td{padding:8px;border-bottom:1px solid #333}img.th{height:44px;border-radius:4px}"
+                    ".sz{color:#999;font-size:12px}</style>"
+                    f"{inner}")
+
+        def do_GET(self):
+            try:
+                self._route()
+            except BrokenPipeError:
+                pass
+            except Exception as e:  # API 错误（如 token 失效）渲染成错误页，不崩服务
+                try:
+                    self._html(500, self._page("出错了", f"<p>出错了：{esc(e)}</p>"))
+                except Exception:
+                    pass
+
+        def _route(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query)
+            name = (qs.get("name") or [""])[0]
+            parts = [p for p in u.path.split("/") if p]
+            if not parts:
+                self.send_response(302)
+                self.send_header("Location", "/list/0")
+                self.end_headers()
+                return
+            if parts[0] == "list" and len(parts) == 2:
+                return self._list(parts[1], (qs.get("up") or [None])[0])
+            if parts[0] == "view" and len(parts) == 2:
+                return self._view(parts[1], name)
+            if parts[0] == "file" and len(parts) == 2:
+                return self._file(parts[1], name)
+            self._html(404, self._page("404", "<p>没有这个路径</p>"))
+
+        def _list(self, dir_id, up):
+            files = api(w.ls, dir_id, space)
+            rows = []
+            if dir_id != "0":
+                back = f"/list/{up}" if up else "/list/0"
+                rows.append(f"<tr><td colspan=2><a href='{back}'>⬆ 上一级</a>"
+                            "　<a href='/list/0'>根目录</a></td></tr>")
+            for f in files:
+                fname = esc(f["name"])
+                if f["type"] == 0:
+                    rows.append(
+                        f"<tr><td>📁 <a href='/list/{f['id']}?up={dir_id}'>{fname}</a></td>"
+                        "<td class=sz>文件夹</td></tr>")
+                else:
+                    ext = os.path.splitext(f["name"])[1].lower()
+                    q = quote(f["name"])
+                    thumb = (f"<img class=th src='{esc(f['thumbUrl'])}' loading=lazy> "
+                             if f.get("thumbUrl") else "")
+                    if ext in _IMG_EXT or ext in _VID_EXT:
+                        link = f"/view/{f['fid']}?name={q}"
+                    else:
+                        link = f"/file/{f['fid']}?name={q}"
+                    rows.append(
+                        f"<tr><td>{thumb}<a href='{link}'>{fname}</a></td>"
+                        f"<td class=sz>{fmt_size(f['size'])}</td></tr>")
+            inner = f"<h3>目录 {esc(dir_id)}</h3><table>{''.join(rows)}</table>"
+            self._html(200, self._page("联通云盘", inner))
+
+        def _view(self, fid, name):
+            ext = os.path.splitext(name)[1].lower()
+            src = f"/file/{fid}?name={quote(name)}"
+            if ext in _VID_EXT:
+                media = (f"<video controls autoplay style='max-width:100%;max-height:92vh' "
+                         f"src='{esc(src)}'></video>")
+            else:
+                media = f"<img style='max-width:100%;max-height:92vh' src='{esc(src)}'>"
+            inner = (f"<p><a href='javascript:history.back()'>← 返回</a>　{esc(name)}</p>"
+                     f"<div style='text-align:center'>{media}</div>")
+            self._html(200, self._page(name or "预览", inner))
+
+        def _file(self, fid, name):
+            url = api(w.download_url, fid, space)
+            headers = {"User-Agent": UA}
+            if self.headers.get("Range"):
+                headers["Range"] = self.headers["Range"]
+            req = urllib.request.Request(url, headers=headers, method="GET")
+            try:
+                resp = urllib.request.urlopen(req, timeout=120)
+            except urllib.error.HTTPError as e:
+                resp = e
+            with resp:
+                status = resp.status
+                ctype = (mimetypes.guess_type(name)[0]
+                         or resp.headers.get("Content-Type")
+                         or "application/octet-stream")
+                self.send_response(status)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Disposition",
+                                 f"inline; filename*=UTF-8''{quote(name)}")
+                for h in ("Content-Length", "Content-Range", "Accept-Ranges",
+                          "ETag", "Last-Modified"):
+                    if resp.headers.get(h):
+                        self.send_header(h, resp.headers[h])
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                shutil.copyfileobj(resp, self.wfile, 256 * 1024)
+
+    addr = ("127.0.0.1", port)
+    print(f"联通云盘本地模式已启动：http://127.0.0.1:{port}/ （仅本机可访问，Ctrl+C 退出）")
+    ThreadingHTTPServer(addr, Handler).serve_forever()
+
+
 def main():
     args = sys.argv[1:]
     space = "0"
@@ -484,6 +635,8 @@ def main():
         dir_ids, file_ids = _parse_refs(argv[3:])
         w.move_items(dir_ids, file_ids, argv[2], source_space=space, target_space=space)
         print("已移动")
+    elif cmd == "serve":
+        serve(w, int(argv[2]) if len(argv) > 2 else 8800, space)
     else:
         print(__doc__)
         sys.exit(2)
