@@ -17,6 +17,10 @@ token 存放在 ~/.config/wopan/config.json（权限 0600），不打印 token �
   wopan.py quota            # 查看容量
   wopan.py ls [目录id]      # 列目录（默认根目录 0，个人空间）
   wopan.py url <fid>        # 取下载直链
+  wopan.py upload <本地文件> [目录id]   # upload2C 分片上传到个人空间
+  wopan.py mkdir <名称> [父目录id]      # 新建文件夹
+  wopan.py rename <type> <id> <新名>    # 重命名（type：0=目录，其余=文件）
+  wopan.py rm <type> <id>               # 删除到回收站（type 同上）
 """
 import base64
 import hashlib
@@ -26,6 +30,7 @@ import random
 import sys
 import time
 import urllib.request
+import uuid
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad, unpad
@@ -33,7 +38,10 @@ from Crypto.Util.Padding import pad, unpad
 BASE = "https://panservice.mail.wo.cn"
 CLIENT_ID = "1001000021"
 CLIENT_SECRET = "XFmi9GS2hzk98jGX"
+APP_ID = "10000001"
 IV = b"wNSOYIB1k1DjY5lA"
+DEFAULT_ZONE_URL = "https://tjupload.pan.wo.cn"
+PART_SIZE = 8 * 1024 * 1024  # upload2C 协议分片大小
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36 Edg/114.0.1823.37")
 CONF_PATH = os.path.expanduser("~/.config/wopan/config.json")
@@ -174,9 +182,140 @@ class WoPan:
     def download_url(self, fid):
         self.ensure()
         data = self.request("wohome", "GetDownloadUrlV2",
-                            param={"type": "1", "fidList": [fid]},
+                            param={"type": "1", "fidList": [fid], "clientId": CLIENT_ID},
                             other={"secret": True})
         return data["list"][0]["downloadUrl"]
+
+    def _family_default_home_id(self):
+        if not getattr(self, "_home_id", ""):
+            data = self.request("wohome", "FamilyUserCurrentEncode",
+                                param={"clientId": CLIENT_ID},
+                                other={"secret": True})
+            self._home_id = str(data["defaultHomeId"])
+        return self._home_id
+
+    def create_directory(self, parent_id, name):
+        """个人空间建目录也要带 familyId（defaultHomeId）。"""
+        self.ensure()
+        data = self.request("wohome", "CreateDirectory",
+                            param={"spaceType": "0",
+                                   "familyId": self._family_default_home_id(),
+                                   "parentDirectoryId": parent_id,
+                                   "directoryName": name, "clientId": CLIENT_ID},
+                            other={"secret": True})
+        return data["id"]
+
+    def get_file_type(self, filename):
+        ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+        if not ext:
+            return "5"
+        if not hasattr(self, "_classify"):
+            try:
+                data = self.request("wohome", "ClassifyRule", param={}, other={"key": True})
+                self._classify = {k.lower(): v["type"]
+                                  for k, v in data.get("fileTypes", {}).items()}
+            except Exception:
+                self._classify = {}
+        return self._classify.get(ext, "5")
+
+    def rename_item(self, type_, item_id, name):
+        self.ensure()
+        self.request("wohome", "RenameFileOrDirectory",
+                     param={"spaceType": "0", "type": type_,
+                            "fileType": "0" if type_ == 0 else self.get_file_type(name),
+                            "id": item_id, "name": name, "clientId": CLIENT_ID},
+                     other={"secret": True})
+
+    def delete_item(self, type_, item_id):
+        self.ensure()
+        self.request("wohome", "DeleteFile",
+                     param={"spaceType": "0", "vipLevel": "0",
+                            "dirList": [item_id] if type_ == 0 else [],
+                            "fileList": [] if type_ == 0 else [item_id],
+                            "clientId": CLIENT_ID},
+                     other={"secret": True})
+
+    # ---- upload2C 分片上传 ----
+    def zone_url(self):
+        if not getattr(self, "_zone", ""):
+            try:
+                data = self.request("wohome", "GetZoneInfo",
+                                    param={"appId": APP_ID}, other={"key": True})
+                self._zone = data.get("url") or DEFAULT_ZONE_URL
+            except Exception:
+                self._zone = DEFAULT_ZONE_URL
+        return self._zone
+
+    def upload_file(self, path, dir_id="0"):
+        """上传本地文件到个人空间目标目录，返回 fid。
+
+        分片规则与 wopan-sdk-go 一致：每片 8 MiB，
+        totalPart = size // 8MiB（为 0 取 1），最后一片为剩余全部字节。
+        """
+        self.ensure()
+        name = os.path.basename(path)
+        size = os.path.getsize(path)
+        raw = json.dumps({"spaceType": "0", "directoryId": dir_id,
+                          "batchNo": time.strftime("%Y%m%d%H%M%S"),
+                          "fileName": name, "fileSize": size,
+                          "fileType": self.get_file_type(name)},
+                         separators=(",", ":"), ensure_ascii=False).encode()
+        file_info = aes_encrypt(raw, self._key_for("wohome"))
+        total_part = size // PART_SIZE or 1
+        unique_id = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+        fid = ""
+        finished = 0
+        with open(path, "rb") as fh:
+            for part_index in range(1, total_part + 1):
+                part_size = size - finished if part_index == total_part else PART_SIZE
+                fh.seek(finished)
+                chunk = fh.read(part_size)
+                fields = {"uniqueId": unique_id, "accessToken": self.access_token,
+                          "fileName": name, "psToken": "undefined",
+                          "fileSize": str(size), "totalPart": str(total_part),
+                          "channel": "wocloud", "directoryId": dir_id,
+                          "fileInfo": file_info, "partSize": str(part_size),
+                          "partIndex": str(part_index)}
+                last_err = None
+                for _ in range(3):
+                    try:
+                        out = self._post_upload(fields, name, chunk)
+                        if out.get("code") != "0000":
+                            raise RuntimeError(
+                                f"upload2C code={out.get('code')} msg={out.get('msg')}")
+                        if (out.get("data") or {}).get("fid"):
+                            fid = out["data"]["fid"]
+                        last_err = None
+                        break
+                    except Exception as e:  # 单片重试
+                        last_err = e
+                if last_err:
+                    raise last_err
+                finished += part_size
+                print(f"\r上传 {name}：{finished}/{size} 字节", end="", flush=True)
+        print()
+        return fid
+
+    def _post_upload(self, fields, filename, chunk):
+        boundary = "----wopan" + uuid.uuid4().hex
+        body = bytearray()
+        for k, v in fields.items():
+            body += (f"--{boundary}\r\nContent-Disposition: form-data; "
+                     f"name=\"{k}\"\r\n\r\n{v}\r\n").encode()
+        body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; "
+                 f"filename=\"{filename}\"\r\n"
+                 "Content-Type: application/octet-stream\r\n\r\n").encode()
+        body += chunk
+        body += f"\r\n--{boundary}--\r\n".encode()
+        req = urllib.request.Request(
+            f"{self.zone_url()}/openapi/client/upload2C",
+            data=bytes(body),
+            headers={"User-Agent": UA, "Origin": "https://pan.wo.cn",
+                     "Referer": "https://pan.wo.cn/",
+                     "Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST")
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read().decode())
 
 
 def fmt_size(n):
@@ -209,6 +348,18 @@ def main():
         print(f"共 {len(files)} 项")
     elif cmd == "url":
         print(w.download_url(sys.argv[2]))
+    elif cmd == "upload":
+        fid = w.upload_file(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "0")
+        print(f"上传成功，fid={fid}")
+    elif cmd == "mkdir":
+        new_id = w.create_directory(sys.argv[3] if len(sys.argv) > 3 else "0", sys.argv[2])
+        print(f"已新建文件夹，id={new_id}")
+    elif cmd == "rename":
+        w.rename_item(int(sys.argv[2]), sys.argv[3], sys.argv[4])
+        print("已重命名")
+    elif cmd == "rm":
+        w.delete_item(int(sys.argv[2]), sys.argv[3])
+        print("已删除（回收站）")
     else:
         print(__doc__)
         sys.exit(2)

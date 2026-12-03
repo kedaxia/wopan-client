@@ -46,7 +46,13 @@ python3 -m venv .venv
 .venv/bin/python wopan.py ls        # 列根目录
 .venv/bin/python wopan.py ls <目录id>
 .venv/bin/python wopan.py url <文件fid>   # 下载直链
+.venv/bin/python wopan.py upload <本地文件> [目录id]   # 分片上传
+.venv/bin/python wopan.py mkdir <名称> [父目录id]      # 新建文件夹
+.venv/bin/python wopan.py rename <type> <id> <新名>    # 重命名（0=目录，其余=文件）
+.venv/bin/python wopan.py rm <type> <id>               # 删除到回收站
 ```
+
+TypeScript 版（`ts/wopan.ts`）命令完全相同，把 `python wopan.py` 换成 `node wopan.ts` 即可。
 
 ## 协议速览
 

@@ -18,13 +18,15 @@
  * 用法（命令行，与 Python 版相同命令）：
  *   WOPAN_REFRESH_TOKEN=xxx node wopan.ts ls
  *   node wopan.ts quota | user | refresh | ls [目录id] | url <fid>
+ *   node wopan.ts upload <本地文件> [目录id] | mkdir <名称> [父目录id]
+ *   node wopan.ts rename <type> <id> <新名> | rm <type> <id>（type：0=目录，其余=文件）
  * token 也可放在 ~/.config/wopan/config.json（{"refresh_token": "..."}）。
  * token 是账号凭证：不要提交进仓库、不要公开分享。
  */
 import { createCipheriv, createDecipheriv, createHash, randomInt } from "node:crypto";
 import { readFileSync, writeFileSync, existsSync, mkdirSync, chmodSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 const BASE = "https://panservice.mail.wo.cn";
 const CLIENT_ID = "1001000021";
@@ -459,7 +461,8 @@ async function main(): Promise<void> {
     conf.access_token = t.accessToken;
     saveConf(conf);
   };
-  const [cmd, arg] = process.argv.slice(2);
+  const argv = process.argv.slice(2);
+  const [cmd, arg] = argv;
   if (cmd === "refresh") {
     await w.refresh();
     console.log("刷新成功（token 已回存本机配置）");
@@ -471,6 +474,22 @@ async function main(): Promise<void> {
     console.log(`容量：已用 ${fmtSize(q.used)} / 共 ${fmtSize(q.total)}（${((q.used / q.total) * 100).toFixed(1)}%）`);
   } else if (cmd === "url") {
     console.log(await w.downloadUrl(arg));
+  } else if (cmd === "upload") {
+    const data = readFileSync(arg);
+    const fid = await w.uploadBuffer(basename(arg), data, argv[2] ?? "0", {
+      onProgress: (done, total) => process.stdout.write(`\r上传 ${basename(arg)}：${done}/${total} 字节`),
+    });
+    console.log(`\n上传成功，fid=${fid}`);
+  } else if (cmd === "mkdir") {
+    const id = await w.createDirectory(argv[2] ?? "0", arg);
+    console.log(`已新建文件夹，id=${id}`);
+  } else if (cmd === "rename") {
+    await w.renameItem(Number(arg), argv[2], argv[3]);
+    console.log("已重命名");
+  } else if (cmd === "rm") {
+    const type = Number(arg);
+    await w.deleteItems(type === 0 ? [argv[2]] : [], type === 0 ? [] : [argv[2]]);
+    console.log("已删除（回收站）");
   } else {
     const files = await w.listFiles(cmd === "ls" && arg ? arg : "0");
     for (const f of files) {
